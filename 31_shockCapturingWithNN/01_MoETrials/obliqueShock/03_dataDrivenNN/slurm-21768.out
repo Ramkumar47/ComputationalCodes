@@ -1,0 +1,7 @@
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0100   232  100   173  100    59    302    103 --:--:-- --:--:-- --:--:--   406
+{"id":"527zOtezRtNl","time":1795078394,"expires":1795121594,"event":"message","topic":"AgniCluster","message":"NN system done at Thursday 19 November 2026 02:23:13 PM IST"}
+sacct: error: slurm_persist_conn_open_without_init: failed to open persistent connection to host:localhost:6819: Connection refused
+sacct: error: Sending PersistInit msg: Connection refused
+sacct: error: Problem talking to the database: Connection refused
