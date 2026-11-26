@@ -1,0 +1,1225 @@
+---
+title: "GPU Computing in Julia with CUDA.jl"
+subtitle: "From first array to your own kernels: ensembles, Monte Carlo, PDEs, storage"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    theme: darkly
+engine: julia
+julia:
+    exeflags: ["+1.13"]
+jupyter: julia-1.13
+execute:
+  eval: false
+  warning: false
+---
+
+# How to use this tutorial
+
+- Each part has **code you run**, a short **explanation**, and **exercises**.
+- Chunks are set to `eval: false` so the file renders without a GPU. To run them while rendering, change it to `eval: true` in the header, or paste the chunks into the Julia REPL or VS Code.
+- Start Julia with `julia -t auto` (CPU threads, used in Part 11).
+- Always use **`Float32`** unless you specifically need double precision (`2f0`, `0.5f0`, `rand(Float32, n)`).
+- Your machine has an Ada and a Hopper card. Commands act on the **active** device (`CUDA.device()`), which is device 0 by default.
+
+| Part | Topic | You will be able to |
+|---|---|---|
+| 1 | GPU arrays, broadcasting, timing | move data, run array math on the GPU, time it correctly |
+| 2 | Hardware mental model | explain threads, warps, blocks, SMs |
+| 3 | First kernels | write and launch your own kernel |
+| 4 | Independent computations | run an ODE ensemble, one trajectory per thread |
+| 5 | Storing results | choose layouts, save histories, write to disk |
+| 6 | Monte Carlo and SDEs | use random numbers and atomics in kernels |
+| 7 | Stencils (PDEs) | do finite differences in 1D and 2D |
+| 8 | Cooperation | use shared memory and `sync_threads()` |
+| 9 | Debugging and profiling | find why a kernel is slow or wrong |
+| 10 | Libraries | use `DiffEqGPU` and `KernelAbstractions` |
+| 11 | Multiple GPUs | split work across your two cards |
+| 12 | Capstone | parameter identification by GPU sweep |
+
+# Part 1: GPU arrays, broadcasting, timing
+
+## Setup and check
+
+```{julia}
+using Pkg
+Pkg.add(["CUDA", "StaticArrays", "BenchmarkTools"])
+
+using CUDA
+CUDA.functional()          # true means the GPU is usable
+CUDA.versioninfo()         # driver, toolkit, devices
+collect(CUDA.devices())    # list all GPUs
+CUDA.device()              # the active one
+```
+
+## CuArray: data on the GPU
+
+```{julia}
+x  = rand(Float32, 10^6)   # CPU array
+xg = CuArray(x)            # copy CPU -> GPU
+y  = Array(xg)             # copy GPU -> CPU
+a  = CUDA.rand(Float32, 10^6)    # created directly on the GPU
+z  = CUDA.zeros(Float32, 1000, 1000)
+```
+
+| PyTorch | Julia |
+|---|---|
+| `torch.rand(n, device="cuda")` | `CUDA.rand(Float32, n)` |
+| `t.cuda()` / `t.cpu()` | `CuArray(x)` / `Array(xg)` |
+| `torch.cuda.synchronize()` | `CUDA.synchronize()` or `CUDA.@sync` |
+| `t.float()` | use `Float32` literals and arrays |
+
+Rule: **keep data on the GPU**. CPU-GPU transfers are slow compared with GPU memory bandwidth.
+
+## Broadcasting: most GPU code is this
+
+```{julia}
+a = CUDA.rand(Float32, 10^7)
+b = CUDA.rand(Float32, 10^7)
+
+c = @. sin(a) * b + 2f0       # one fused GPU kernel (the @. adds dots everywhere)
+s = sum(c)                    # GPU reduction, returns a scalar
+m = maximum(c)
+
+A = CUDA.rand(Float32, 2000, 2000)
+B = A * A                     # matrix multiply (cuBLAS, highly tuned)
+```
+
+`@.` is a **macro**: it rewrites `sin(a) * b + 2f0` into `sin.(a) .* b .+ 2f0`. All the dotted operations fuse into a single kernel, so no temporary arrays are created.
+
+## Timing correctly
+
+GPU calls are **asynchronous**: Julia returns as soon as the kernel is launched. Two consequences:
+
+1. Without `CUDA.@sync` you time only the launch.
+2. The first call includes **compilation**, so run once before timing.
+
+```{julia}
+using BenchmarkTools
+@btime CUDA.@sync @. sin($a) * $b + 2f0     # $ interpolates globals (needed for BenchmarkTools)
+CUDA.@time @. sin(a) * b + 2f0              # also reports GPU allocations
+```
+
+## Scalar indexing: the classic trap
+
+```{julia}
+CUDA.allowscalar(false)      # turn silent slowness into an error while learning
+a[1]                         # now throws; reading one element is a GPU->CPU round trip
+CUDA.@allowscalar a[1]       # explicit and intentional, fine for a one-off check
+```
+
+Never loop over a `CuArray` element by element in normal Julia code. Use broadcasting or a kernel.
+
+## Exercises {.unnumbered}
+
+1. Compare `sum(sin.(x))` on CPU and on GPU for sizes `10^3, 10^4, ..., 10^8`. At what size does the GPU win?
+2. Time a `4000×4000` matrix product in `Float32` and `Float64`. Repeat on both of your cards.
+3. Write `@. a^2 + b^2 - 2a*b` and verify the result against `(a - b).^2` using `≈`.
+
+# Part 2: Hardware mental model
+
+| Software concept | Hardware | Notes |
+|---|---|---|
+| **Thread** | one CUDA core (lane) at an instant | one execution of the kernel body, with its own index and registers |
+| **Warp** | 32 lanes in lockstep | the unit of execution; fixed by hardware |
+| **Block** | assigned to one **SM** | chunk of threads you choose; shares fast memory and can synchronize |
+| **Grid** | all blocks of a launch | spread across all SMs |
+| **SM** | a group of cores, 4 warp schedulers | independent of other SMs |
+
+Key facts:
+
+- A kernel is the **body of the loop**. The GPU launches one thread per iteration, each with a different index.
+- A block of 256 threads becomes 8 warps. Each warp executes **one instruction for all 32 threads** (SIMT).
+- On your Ada and Hopper cards an SM has 128 FP32 cores, so 4 warps issue per cycle. Many more warps are **resident** (Ada: up to 48, Hopper: up to 64) so the SM can switch when one waits on memory.
+- You launch **far more threads than cores**. The extra threads are what hide memory latency.
+- Block size: a multiple of 32, at most 1024. Use **128 or 256** by default.
+- Threads in a block can cooperate; threads in different blocks cannot.
+- **Divergence**: if threads of one warp take different branches, the branches run one after another.
+- **Coalescing**: if the 32 threads of a warp access 32 consecutive addresses, memory is read in a few transactions. Scattered access is much slower.
+
+Query your own devices:
+
+```{julia}
+for (i, dev) in enumerate(CUDA.devices())
+    println(i - 1, ": ", CUDA.name(dev), ", cc ", CUDA.capability(dev))
+    println("   SMs:               ", CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+    println("   max threads/block: ", CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK))
+    println("   max threads/SM:    ", CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTI_PROCESSOR))
+    println("   warp size:         ", CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_WARP_SIZE))
+    println("   memory (GB):       ", round(CUDA.totalmem(dev) / 2^30, digits = 1))
+end
+```
+
+Precision note: Ada has very low Float64 throughput (about 1/64 of Float32). Hopper runs Float64 at about half the Float32 rate. For ODE work, use `Float32` on Ada and consider `Float64` on Hopper.
+
+## Exercises {.unnumbered}
+
+1. For each card, compute resident warps per SM and total SMs. What is the maximum number of resident threads on the whole GPU?
+2. With 256-thread blocks and a 1536-thread SM limit, how many blocks fit on one SM? What about 1024-thread blocks?
+
+# Part 3: Your first kernels
+
+## Kernel anatomy
+
+```{julia}
+using CUDA
+
+function axpy!(out, x, y, a)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x   # global thread index (1-based)
+    if i <= length(x)                                       # guard: grid may have extra threads
+        @inbounds out[i] = a * x[i] + y[i]
+    end
+    return nothing                                          # kernels must return nothing
+end
+
+N   = 10^6
+x   = CUDA.rand(Float32, N)
+y   = CUDA.rand(Float32, N)
+out = similar(x)
+
+threads = 256
+blocks  = cld(N, threads)          # ceiling division
+@cuda threads=threads blocks=blocks axpy!(out, x, y, 2f0)
+
+out ≈ 2f0 .* x .+ y                # verify against broadcasting
+```
+
+Breakdown:
+
+- `blockIdx().x`, `blockDim().x`, `threadIdx().x`: block number, block size, thread number inside the block. All are 1-based.
+- Global index = `(blockIdx - 1) * blockDim + threadIdx`.
+- `@cuda threads=... blocks=... f(args...)` is a **macro**: it compiles `f` for the GPU and launches it. The launch is asynchronous.
+- `@inbounds` skips bounds checks. Safe here because of the `if i <= length(x)` guard.
+- Scalars (`2f0`) and arrays are passed as arguments. Arrays are `CuArray`s, which the kernel sees as device arrays.
+
+## Choosing launch parameters automatically
+
+```{julia}
+kern   = @cuda launch=false axpy!(out, x, y, 2f0)   # compile only, do not launch
+config = launch_configuration(kern.fun)             # suggested limits for THIS kernel
+threads = min(N, config.threads)
+blocks  = cld(N, threads)
+kern(out, x, y, 2f0; threads = threads, blocks = blocks)
+CUDA.synchronize()
+```
+
+Use this pattern for real code. It respects the limits imposed by registers and shared memory.
+
+## Rules for code inside a kernel
+
+- Return `nothing`.
+- **No heap allocation**: no `zeros(n)`, `[a, b]`, `push!`, copying slices.
+- **Type-stable**: every variable's type must be inferable. Do not mix `Float32` and `Float64`.
+- No `println`, strings, `Dict`, I/O, or global non-constant variables.
+- Only GPU-compatible functions: scalar math (`sin`, `exp`, `sqrt`), `StaticArrays`, and your own helper functions that obey these rules.
+- Helper functions need **no `@cuda`**. They are compiled with the kernel.
+
+## Exercises {.unnumbered}
+
+1. Write a kernel that computes `out[i] = sin(x[i])^2 + cos(x[i])^2`. Check that the result is close to 1.
+2. Remove the `if i <= length(x)` guard and use `N = 1_000_000 + 7`. What happens?
+3. Write a kernel `saxpy_stride!` where each thread handles several elements using a loop `for j in i:stride:length(x)` with `stride = blockDim().x * gridDim().x`. Launch it with only 64 blocks. This is the **grid-stride loop**, useful when `N` is larger than you want to launch.
+
+# Part 4: Independent computations (ODE ensembles)
+
+This is the pattern most useful for your work: **one initial condition or parameter set per thread, each running its own time loop.**
+
+## Static arrays
+
+```{julia}
+using StaticArrays
+
+v = SVector(1f0, 2f0, 3f0)     # fixed-size vector, no heap allocation
+w = SA[4f0, 5f0, 6f0]          # shorthand
+v + w, 2f0 * v, v[2]
+```
+
+`SVector` is similar to `std::array<float, 3>` with arithmetic. Its size is part of its type, so the compiler can keep it in registers. It is immutable: create a new one instead of assigning to elements.
+
+## A generic RK4 step
+
+```{julia}
+# right-hand side: state u, parameters p (both static)
+lorenz(u, p) = SVector(p[1] * (u[2] - u[1]),
+                       u[1] * (p[2] - u[3]) - u[2],
+                       u[1] * u[2] - p[3] * u[3])
+
+@inline function rk4(f, u, p, dt)
+    k1 = f(u, p)
+    k2 = f(u + 0.5f0 * dt * k1, p)
+    k3 = f(u + 0.5f0 * dt * k2, p)
+    k4 = f(u + dt * k3, p)
+    return u + (dt / 6f0) * (k1 + 2f0 * k2 + 2f0 * k3 + k4)
+end
+```
+
+Because `rk4` takes the right-hand side `f` as an argument, you can reuse it for any system. It is plain Julia, so it also runs on the CPU, which is useful for testing.
+
+## Test on the CPU first
+
+```{julia}
+function lorenz_cpu(ρ, dt, nsteps)
+    p = SVector(10f0, ρ, 8f0/3f0)
+    u = SVector(1f0, 0f0, 0f0)
+    for _ in 1:nsteps
+        u = rk4(lorenz, u, p, dt)
+    end
+    return u
+end
+
+lorenz_cpu(28f0, 0.001f0, 1000)
+@code_warntype lorenz_cpu(28f0, 0.001f0, 1000)   # check for type stability (no red "Any")
+```
+
+## The kernel: one trajectory per thread
+
+```{julia}
+function lorenz_final!(final, ρs, dt, nsteps)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(ρs)
+        p = SVector(10f0, ρs[i], 8f0/3f0)
+        u = SVector(1f0, 0f0, 0f0)
+        for _ in 1:nsteps                 # serial time loop inside each thread
+            u = rk4(lorenz, u, p, dt)
+        end
+        @inbounds begin
+            final[i, 1] = u[1]            # i is the FIRST index: coalesced writes
+            final[i, 2] = u[2]
+            final[i, 3] = u[3]
+        end
+    end
+    return nothing
+end
+
+N     = 100_000
+ρs    = CuArray(collect(range(20f0, 40f0; length = N)))
+final = CUDA.zeros(Float32, N, 3)
+dt, nsteps = 0.001f0, 1000
+
+kern = @cuda launch=false lorenz_final!(final, ρs, dt, nsteps)
+th   = min(N, launch_configuration(kern.fun).threads)
+kern(final, ρs, dt, nsteps; threads = th, blocks = cld(N, th))
+CUDA.synchronize()
+```
+
+## Verify against the CPU
+
+```{julia}
+ref = lorenz_cpu(Array(ρs)[1], dt, nsteps)
+gpu = Array(final[1, :])
+maximum(abs.(gpu .- ref))        # should be tiny (Float32 round-off)
+```
+
+Do not compare long chaotic trajectories point by point: Float32 round-off grows exponentially. Compare short times, or compare statistics.
+
+## Timing against the CPU
+
+```{julia}
+function lorenz_cpu_all(ρs, dt, nsteps)
+    out = Matrix{Float32}(undef, length(ρs), 3)
+    Threads.@threads for i in eachindex(ρs)
+        u = lorenz_cpu(ρs[i], dt, nsteps)
+        out[i, 1], out[i, 2], out[i, 3] = u
+    end
+    return out
+end
+
+ρs_host = Array(ρs)
+@btime lorenz_cpu_all($ρs_host, $dt, $nsteps)
+@btime CUDA.@sync $kern($final, $ρs, $dt, $nsteps; threads = $th, blocks = $(cld(N, th)))
+```
+
+## Exercises {.unnumbered}
+
+1. Change `N` from `10^2` to `10^7` and plot GPU and CPU time against `N`. Where is the crossover?
+2. Replace `lorenz` with a damped pendulum `θ' = ω, ω' = -sin(θ) - c ω` (2 states) and sweep the damping `c`.
+3. Make the initial condition vary per thread instead of the parameter.
+4. Replace RK4 with explicit Euler and compare accuracy and speed.
+
+# Part 5: Storing results
+
+## Choose the layout so that thread index is first
+
+Julia arrays are column-major: `out[i, 2]` and `out[i+1, 2]` are neighbours in memory. Since neighbouring threads have neighbouring `i`, writing `out[i, component]` gives coalesced access. The opposite layout `out[component, i]` is slower for this pattern.
+
+## Save the trajectory (every k-th step)
+
+```{julia}
+function lorenz_save!(out, ρs, dt, nsteps, save_every)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(ρs)
+        p = SVector(10f0, ρs[i], 8f0/3f0)
+        u = SVector(1f0, 0f0, 0f0)
+        k = 1
+        for c in 1:3
+            @inbounds out[i, k, c] = u[c]            # store initial state
+        end
+        for n in 1:nsteps
+            u = rk4(lorenz, u, p, dt)
+            if n % save_every == 0
+                k += 1
+                for c in 1:3
+                    @inbounds out[i, k, c] = u[c]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+N, nsteps, save_every = 1000, 10_000, 10
+nsave = nsteps ÷ save_every
+ρs  = CuArray(collect(range(20f0, 40f0; length = N)))
+out = CUDA.zeros(Float32, N, nsave + 1, 3)           # allocate OUTSIDE the kernel
+
+kern = @cuda launch=false lorenz_save!(out, ρs, 0.001f0, nsteps, save_every)
+th   = min(N, launch_configuration(kern.fun).threads)
+kern(out, ρs, 0.001f0, nsteps, save_every; threads = th, blocks = cld(N, th))
+CUDA.synchronize()
+```
+
+Memory estimate before launching:
+
+```{julia}
+bytes = N * (nsave + 1) * 3 * sizeof(Float32)
+println(round(bytes / 2^30, digits = 3), " GB")
+CUDA.memory_status()       # free and used GPU memory
+```
+
+If the array does not fit, reduce `save_every`, save fewer components, or process the ensemble in **batches** (loop over chunks of `ρs` and copy each result to the CPU).
+
+## A small fixed-size array inside the thread
+
+```{julia}
+function with_history!(final, x0s, dt)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(x0s)
+        hist = MVector{10, Float32}(undef)       # size must be a compile-time constant
+        x = x0s[i]
+        for n in 1:10
+            x += dt * (-x)
+            hist[n] = x
+        end
+        @inbounds final[i] = hist[10] + hist[1]
+    end
+    return nothing
+end
+```
+
+`MVector` is the mutable static vector. Use it only for small, fixed-size scratch data. Long histories belong in a preallocated global array as above.
+
+## Bring results back and save to disk
+
+```{julia}
+Pkg.add(["JLD2", "NPZ", "Plots"])
+using JLD2, NPZ
+
+host = Array(out)                                 # GPU -> CPU
+jldsave("lorenz_sweep.jld2"; traj = host, rho = Array(ρs))   # Julia format
+npzwrite("lorenz_sweep.npy", host)                # NumPy format, readable from Python
+
+using Plots
+plot(host[1, :, 1], host[1, :, 3], xlabel = "x", ylabel = "z", legend = false)
+```
+
+In Python: `np.load("lorenz_sweep.npy")`. The array arrives with the same shape `(N, nsave+1, 3)`, with Julia's indices shifted to 0-based.
+
+## Exercises {.unnumbered}
+
+1. Save only `x` and `z`. How much memory do you save?
+2. Add a second output array of shape `(N,)` containing the maximum of `|x|` over the trajectory, computed in the loop without storing the history.
+3. Load the `.npy` file in Python and plot three trajectories.
+
+# Part 6: Monte Carlo and SDEs
+
+## Random numbers inside kernels
+
+`rand()` and `randn()` work inside kernels. Each thread gets an independent stream.
+
+```{julia}
+CUDA.seed!(1234)                  # reproducible runs
+
+function pi_kernel!(hits, nsamples)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(hits)
+        c = 0
+        for _ in 1:nsamples
+            x = rand(Float32)
+            y = rand(Float32)
+            c += (x * x + y * y <= 1f0)       # Bool adds as 0 or 1
+        end
+        @inbounds hits[i] = c
+    end
+    return nothing
+end
+
+N, nsamples = 2^20, 1000
+hits = CUDA.zeros(Int, N)
+kern = @cuda launch=false pi_kernel!(hits, nsamples)
+th   = min(N, launch_configuration(kern.fun).threads)
+kern(hits, nsamples; threads = th, blocks = cld(N, th))
+4 * sum(hits) / (N * nsamples)             # estimate of π
+```
+
+The reduction `sum(hits)` runs on the GPU. Only one number returns to the CPU.
+
+## Stochastic differential equation (Euler-Maruyama)
+
+Ornstein-Uhlenbeck process: `dX = θ(μ - X) dt + σ dW`.
+
+```{julia}
+using Statistics
+
+function ou_kernel!(final, x0, θ, μ, σ, dt, nsteps)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(final)
+        x = x0
+        s = σ * sqrt(dt)
+        for _ in 1:nsteps
+            x += θ * (μ - x) * dt + s * randn(Float32)
+        end
+        @inbounds final[i] = x
+    end
+    return nothing
+end
+
+N      = 2^20
+final  = CUDA.zeros(Float32, N)
+θ, μ, σ, x0 = 1f0, 2f0, 0.5f0, 0f0
+dt, nsteps  = 0.01f0, 300                  # T = 3
+
+kern = @cuda launch=false ou_kernel!(final, x0, θ, μ, σ, dt, nsteps)
+th   = min(N, launch_configuration(kern.fun).threads)
+kern(final, x0, θ, μ, σ, dt, nsteps; threads = th, blocks = cld(N, th))
+
+T = dt * nsteps
+println("mean:     ", mean(final), "   theory: ", μ + (x0 - μ) * exp(-θ * T))
+println("variance: ", var(final),  "   theory: ", σ^2 / (2θ) * (1 - exp(-2θ * T)))
+```
+
+Comparing with theory is the standard way to validate a stochastic kernel.
+
+## Atomics: many threads updating one location
+
+When several threads must add to the same memory location (histograms, counters), a plain `+=` loses updates. Use an **atomic** operation.
+
+```{julia}
+function hist_kernel!(counts, x, lo, hi)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(x)
+        nb = length(counts)
+        b  = clamp(floor(Int, (x[i] - lo) / (hi - lo) * nb) + 1, 1, nb)
+        CUDA.@atomic counts[b] += 1
+    end
+    return nothing
+end
+
+counts = CUDA.zeros(Int, 60)
+kern = @cuda launch=false hist_kernel!(counts, final, -1f0, 5f0)
+th   = min(length(final), launch_configuration(kern.fun).threads)
+kern(counts, final, -1f0, 5f0; threads = th, blocks = cld(length(final), th))
+Array(counts)
+```
+
+Atomics on a few hot locations serialize the threads. For heavy histograms, accumulate per block in shared memory first (Part 8).
+
+## Exercises {.unnumbered}
+
+1. Estimate `π` with `nsamples = 10`, `100`, `1000`. How does the error scale with the total number of samples?
+2. Simulate geometric Brownian motion `dS = μ S dt + σ S dW` and compare the mean with `S0 * exp(μ T)`.
+3. Simulate a walker that stops when it exits `[-1, 1]` (variable loop length per thread). Measure how divergence affects speed compared with fixed-length walks.
+
+# Part 7: Stencils (finite differences)
+
+When each output depends on its neighbours, the rules are:
+
+- One thread computes **one output point** and reads its neighbours from the **input** array.
+- Write to a **separate output array** (double buffering) so a thread never reads a value another thread has already overwritten.
+- Swap the two arrays each step. The time loop stays on the CPU and only launches kernels.
+
+## 1D heat equation: broadcasting version
+
+```{julia}
+N  = 10^6
+u  = CUDA.rand(Float32, N)
+un = copy(u)                  # copy so boundary values exist in both buffers
+r  = 0.25f0                   # D*dt/dx^2, explicit stability needs r <= 0.5
+
+for step in 1:1000
+    @views un[2:end-1] .= u[2:end-1] .+ r .* (u[3:end] .- 2f0 .* u[2:end-1] .+ u[1:end-2])
+    global u, un = un, u      # swap names, no data copied
+end
+CUDA.synchronize()
+```
+
+## 1D kernel version
+
+```{julia}
+function diffuse1d!(un, u, r)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if 2 <= i <= length(u) - 1
+        @inbounds un[i] = u[i] + r * (u[i+1] - 2f0 * u[i] + u[i-1])
+    end
+    return nothing
+end
+
+N  = 10^6
+u  = CUDA.rand(Float32, N); un = copy(u); r = 0.25f0
+kern = @cuda launch=false diffuse1d!(un, u, r)
+th   = min(N, launch_configuration(kern.fun).threads)
+
+for step in 1:1000
+    kern(un, u, r; threads = th, blocks = cld(N, th))
+    global u, un = un, u
+end
+CUDA.synchronize()
+```
+
+Kernels on the same stream run in order, so no `synchronize` is needed between steps.
+
+## 2D heat equation: 2D thread indices
+
+```{julia}
+function diffuse2d!(un, u, r)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x   # first array index
+    j = (blockIdx().y - 1) * blockDim().y + threadIdx().y   # second array index
+    nx, ny = size(u)
+    if 2 <= i <= nx - 1 && 2 <= j <= ny - 1
+        @inbounds un[i, j] = u[i, j] + r * (u[i+1, j] + u[i-1, j] +
+                                            u[i, j+1] + u[i, j-1] - 4f0 * u[i, j])
+    end
+    return nothing
+end
+
+nx, ny = 2048, 2048
+u  = CUDA.zeros(Float32, nx, ny)
+u[nx÷2-20:nx÷2+20, ny÷2-20:ny÷2+20] .= 1f0      # hot square in the middle
+un = copy(u)
+r  = 0.2f0                                       # 2D explicit stability: r <= 0.25
+
+threads = (32, 8)                                # 256 threads per block
+blocks  = (cld(nx, 32), cld(ny, 8))
+
+snapshots = Matrix{Float32}[]
+for step in 1:2000
+    @cuda threads=threads blocks=blocks diffuse2d!(un, u, r)
+    global u, un = un, u
+    step % 500 == 0 && push!(snapshots, Array(u))   # save a snapshot to the CPU
+end
+CUDA.synchronize()
+
+using Plots
+heatmap(snapshots[end], aspect_ratio = 1)
+```
+
+Why `threads = (32, 8)`:
+
+- `x` varies fastest inside a block, and warps are cut from that order. A warp therefore covers 32 consecutive values of `i` at fixed `j`.
+- Julia is column-major, so `u[i, j]` and `u[i+1, j]` are adjacent. Map `x` to the **first** array index to get coalesced reads.
+- The product `32 * 8 = 256` must not exceed 1024.
+
+## Boundary conditions
+
+The `if` guard leaves boundary points untouched, so they keep their initial values (**Dirichlet**). For other conditions, apply them after each step with a small operation:
+
+```{julia}
+# Neumann (zero gradient) on the left edge, using a view and broadcasting
+@views u[1, :] .= u[2, :]
+```
+
+## Higher dimensions and when to use the GPU
+
+- 3D: add `threadIdx().z` and `blockIdx().z`; launch with `threads = (32, 4, 2)` and a 3-tuple of blocks.
+- Beyond 3D: flatten to a 1D launch and decode with `CartesianIndices(u)[idx]`.
+- A single small grid (for example 20×20) is **too small** for a GPU: only a few SMs get work and launch overhead dominates. A GPU pays off for large grids (roughly 512² and up) or for **many small grids** simulated together.
+
+## Exercises {.unnumbered}
+
+1. Add a source term `+ dt * q[i, j]` where `q` is a `CuArray`.
+2. Implement the 1D advection equation with an upwind scheme and check that a pulse moves at speed `c`.
+3. Compare broadcasting and the kernel for the 2D case. Which is faster?
+4. Extend the 2D kernel to 3D.
+
+# Part 8: Cooperation inside a block (shared memory)
+
+Blocks exist so that threads can **share data and synchronize**. Shared memory is a small, fast on-chip array visible to all threads of one block.
+
+## Block-level sum reduction
+
+```{julia}
+function block_sum!(partial, x)
+    tid = threadIdx().x
+    i   = (blockIdx().x - 1) * blockDim().x + tid
+    sh  = CuStaticSharedArray(Float32, 256)      # fixed size, one per block
+    sh[tid] = i <= length(x) ? x[i] : 0f0        # load (pad with zeros)
+    sync_threads()                               # wait until everyone has loaded
+
+    s = blockDim().x ÷ 2
+    while s > 0                                  # tree reduction: halve the active threads
+        if tid <= s
+            sh[tid] += sh[tid + s]
+        end
+        sync_threads()                           # every thread must reach this line
+        s ÷= 2
+    end
+
+    if tid == 1
+        partial[blockIdx().x] = sh[1]            # one result per block
+    end
+    return nothing
+end
+
+N = 10^7
+x = CUDA.rand(Float32, N)
+nblocks = cld(N, 256)
+partial = CUDA.zeros(Float32, nblocks)
+@cuda threads=256 blocks=nblocks block_sum!(partial, x)
+
+sum(partial) ≈ sum(x)            # second stage: reduce the per-block results
+```
+
+Rules:
+
+- `sync_threads()` must be reached by **all threads of the block**. Never put it inside an `if` that only some threads enter.
+- The shared array size must be a compile-time constant. Block size must match the declared size (256 here).
+- Different blocks cannot synchronize inside a kernel. Combine block results with a second kernel, a second pass (as above), or atomics.
+
+## Tiling idea (what makes matrix multiply fast)
+
+A naive matrix multiply makes each thread read a whole row of `A` and a whole column of `B` from global memory, re-reading the same values many times. The tiled version:
+
+1. A block owns one tile of `C`.
+2. For each tile along the shared dimension, the block's threads **cooperatively load** one tile of `A` and one of `B` into shared memory.
+3. `sync_threads()`, then each thread accumulates from shared memory.
+4. `sync_threads()` again before loading the next tile.
+
+Every loaded value is reused by many threads, so global memory traffic drops by roughly the tile width. For real work call `A * B` (cuBLAS). Writing the tiled version once is a good exercise.
+
+## Exercises {.unnumbered}
+
+1. Modify `block_sum!` to compute the maximum instead of the sum.
+2. Compute a histogram using a per-block histogram in shared memory, then merge the block histograms with atomics. Compare with the global-atomics version from Part 6.
+3. Implement the tiled matrix multiply with `16×16` tiles. Check against `A * B`.
+
+# Part 9: Debugging and profiling
+
+## When something is wrong
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| Error mentioning `GPUCompiler`, `dynamic function invocation`, or a non-`isbits` argument | type instability, allocation, or a non-GPU-compatible call | `CUDA.@device_code_warntype @cuda launch=false f(args...)` |
+| Wrong numbers, no error | race condition, off-by-one in the guard, reading and writing the same array | use separate input and output arrays; compare against a CPU version on a small case |
+| Kernel fails or crashes at random | out-of-bounds access (often with `@inbounds`) | remove `@inbounds`; run `julia --check-bounds=yes` |
+| Extremely slow | scalar indexing, accidental `Float64`, CPU-GPU transfers inside a loop | `CUDA.allowscalar(false)`; check eltypes with `eltype(x)` |
+| `OutOfMemoryError` | arrays too large | `CUDA.memory_status()`; reduce `N`, save fewer values, batch |
+
+Habits that prevent most bugs:
+
+- Write the per-thread logic as a **plain Julia function** first and test it on the CPU with `SVector` inputs.
+- Test the kernel on a **small** `N` and compare with the CPU result.
+- Use `Float32` literals everywhere inside kernels.
+
+## Memory management
+
+```{julia}
+CUDA.memory_status()
+x = nothing          # drop references
+GC.gc(); CUDA.reclaim()   # free GPU memory that is no longer referenced
+```
+
+## Profiling
+
+```{julia}
+CUDA.@profile begin
+    @cuda threads=th blocks=cld(N, th) diffuse1d!(un, u, r)
+    CUDA.synchronize()
+end
+```
+
+The profile shows kernel time, memory copies, and launch gaps. Use it before rewriting anything:
+
+- Mostly **copies**: you move data too often.
+- Many **short kernels with gaps**: launch overhead dominates, so fuse operations or batch more work per kernel.
+- One long kernel: consider coalescing, divergence, and register use.
+
+For deeper analysis use NVIDIA Nsight Systems or Nsight Compute, and `compute-sanitizer julia script.jl` to catch invalid memory accesses.
+
+## Performance checklist
+
+1. Enough threads (about 10⁴ or more, ideally 10⁵+)?
+2. `Float32` throughout?
+3. Thread index on the **first** array index?
+4. No scalar indexing, no allocation, no CPU round trips inside loops?
+5. Similar work per thread within a warp (little divergence)?
+6. Block size 128 or 256, chosen via `launch_configuration`?
+
+# Part 10: Libraries
+
+## DiffEqGPU: ready-made GPU ODE solvers
+
+Use it when a suitable solver exists, since it provides adaptive stepping, saving, and ensembles without writing a kernel. Your right-hand side must be out-of-place, static, and allocation-free.
+
+```{julia}
+Pkg.add(["DiffEqGPU", "OrdinaryDiffEq"])
+using DiffEqGPU, OrdinaryDiffEq, StaticArrays, CUDA
+
+function lorenz_de(u, p, t)
+    SVector(p[1] * (u[2] - u[1]),
+            u[1] * (p[2] - u[3]) - u[2],
+            u[1] * u[2] - p[3] * u[3])
+end
+
+u0   = SVector(1f0, 0f0, 0f0)
+p    = SVector(10f0, 28f0, 8f0/3f0)
+prob = ODEProblem{false}(lorenz_de, u0, (0f0, 10f0), p)
+
+N = 100_000
+prob_func = (prob, i, repeat) ->
+    remake(prob, p = SVector(10f0, 20f0 + 20f0 * i / N, 8f0/3f0))
+eprob = EnsembleProblem(prob, prob_func = prob_func, safetycopy = false)
+
+# fixed step
+sol = solve(eprob, GPUTsit5(), EnsembleGPUKernel(CUDA.CUDABackend()),
+            trajectories = N, adaptive = false, dt = 0.01f0, save_everystep = false)
+
+# adaptive step (each thread chooses its own step size)
+sol = solve(eprob, GPUTsit5(), EnsembleGPUKernel(CUDA.CUDABackend()),
+            trajectories = N, adaptive = true, dt = 0.01f0,
+            reltol = 1f-6, abstol = 1f-6, save_everystep = false)
+
+sol.u[1].u[end]        # final state of trajectory 1
+```
+
+The API changes between versions. If a call fails, check the `DiffEqGPU.jl` documentation for the current `EnsembleGPUKernel` signature.
+
+Choosing between your own kernel and `DiffEqGPU`:
+
+| Need | Choose |
+|---|---|
+| Standard method (Tsit5, Vern7, Rosenbrock), adaptive stepping, saving | `DiffEqGPU` |
+| Fixed-step custom scheme, SDE, Monte Carlo logic, fused post-processing (costs, statistics) | your own kernel |
+| Large single system (method of lines) | `CuArray` state + `OrdinaryDiffEq` with broadcasting |
+
+## KernelAbstractions: one kernel for any GPU
+
+Write the kernel once and run it on NVIDIA, AMD, Apple, Intel, or the CPU.
+
+```{julia}
+Pkg.add("KernelAbstractions")
+using KernelAbstractions, CUDA
+
+@kernel function axpy_ka!(out, @Const(x), @Const(y), a)
+    i = @index(Global)
+    out[i] = a * x[i] + y[i]
+end
+
+backend = CUDABackend()
+x = CUDA.rand(Float32, 10^6); y = CUDA.rand(Float32, 10^6); out = similar(x)
+axpy_ka!(backend, 256)(out, x, y, 2f0; ndrange = length(x))
+KernelAbstractions.synchronize(backend)
+
+# the same kernel on the CPU, useful for debugging
+xc, yc = Array(x), Array(y); outc = similar(xc)
+axpy_ka!(CPU(), 256)(outc, xc, yc, 2f0; ndrange = length(xc))
+outc ≈ Array(out)
+```
+
+`@index(Global, Cartesian)` gives multi-dimensional indices for N-D arrays without manual index arithmetic.
+
+## Neural networks on GPU (for your PINN work)
+
+```{julia}
+Pkg.add(["Lux", "Zygote", "Optimisers", "Random"])
+using Lux, Random, Zygote, Optimisers
+
+rng   = Random.default_rng()
+model = Chain(Dense(2 => 64, tanh), Dense(64 => 64, tanh), Dense(64 => 1))
+dev   = gpu_device()                       # picks the CUDA device if available
+ps, st = Lux.setup(rng, model) |> dev
+xin   = dev(rand(Float32, 2, 1024))
+yout, _ = model(xin, ps, st)
+```
+
+Lux parameters and inputs on the GPU make the whole forward and backward pass run there, and `SciMLSensitivity.jl` provides gradients through ODE solves. Use this route for neural right-hand sides and PINNs, and use custom kernels for the simulation parts around them.
+
+## Exercises {.unnumbered}
+
+1. Reproduce Part 4 with `DiffEqGPU` and compare timing with your hand-written RK4 kernel.
+2. Port the `diffuse2d!` kernel to `KernelAbstractions` using `@index(Global, Cartesian)`.
+3. Run the `KernelAbstractions` kernel on the CPU backend and on the GPU. Do the results agree?
+
+# Part 11: Multiple GPUs
+
+Julia does not split work across GPUs for you. You partition the data and run one task per GPU.
+
+## Basics
+
+```{julia}
+collect(CUDA.devices())
+CUDA.device!(1)                 # switch active device (0-based)
+CUDA.name(CUDA.device())
+
+CUDA.device!(0) do              # scoped: restores the previous device afterwards
+    x = CUDA.rand(Float32, 10^6)
+end
+```
+
+- A `CuArray` belongs to the device that was active when it was created.
+- The active device is **task-local**, so different Julia tasks can drive different GPUs at the same time. Start Julia with `-t auto`.
+
+## Splitting an ensemble, weighted by speed
+
+```{julia}
+function run_on(dev, ρs_chunk, dt, nsteps)
+    CUDA.device!(dev)
+    ρs    = CuArray(ρs_chunk)
+    final = CUDA.zeros(Float32, length(ρs), 3)
+    kern  = @cuda launch=false lorenz_final!(final, ρs, dt, nsteps)
+    th    = min(length(ρs), launch_configuration(kern.fun).threads)
+    kern(final, ρs, dt, nsteps; threads = th, blocks = cld(length(ρs), th))
+    return Array(final)               # copy back (this also synchronizes)
+end
+
+function split_counts(N, w)
+    c = floor.(Int, N .* w ./ sum(w))
+    c[end] += N - sum(c)
+    return c
+end
+
+devs    = collect(CUDA.devices())
+weights = [1.0, 1.5]                  # relative speeds; tune by timing each card alone
+N       = 2_000_000
+ρs_host = collect(range(20f0, 40f0; length = N))
+counts  = split_counts(N, weights[1:length(devs)])
+stops   = cumsum(counts); starts = [1; stops[1:end-1] .+ 1]
+
+tasks = [Threads.@spawn run_on(d, ρs_host[a:b], 0.001f0, 1000)
+         for (d, a, b) in zip(devs, starts, stops)]
+result = reduce(vcat, fetch.(tasks))
+```
+
+Guidelines:
+
+- Independent work (ensembles, sweeps, Monte Carlo) splits cleanly with no communication.
+- If GPUs must exchange data every step (domain decomposition), you need peer-to-peer copies or `NCCL.jl`. Start with the independent case.
+- Cards of different speed need **proportional** chunks, otherwise the faster card idles.
+- Each card holds only its own chunk, so each chunk must fit in that card's memory.
+
+## Exercises {.unnumbered}
+
+1. Time `run_on` for each card separately with the same chunk and compute the weights from the timings.
+2. Verify that the multi-GPU result equals the single-GPU result.
+
+# Part 12: Capstone: parameter identification by GPU sweep
+
+Task: given noisy measurements of a damped oscillator `x'' + 2ζω x' + ω² x = 0`, find `(ζ, ω)` by evaluating the cost function on a large grid of parameter pairs, one pair per thread. This mirrors a system-identification workflow.
+
+## Model and synthetic data (CPU)
+
+```{julia}
+using CUDA, StaticArrays, Statistics
+
+osc(u, p) = SVector(u[2], -2f0 * p[1] * p[2] * u[2] - p[2]^2 * u[1])   # p = (ζ, ω)
+
+# rk4 from Part 4 is reused: generic in the right-hand side
+
+function simulate(p, dt, k, nobs)
+    u = SVector(1f0, 0f0)
+    y = Vector{Float32}(undef, nobs)
+    for n in 1:nobs
+        for _ in 1:k
+            u = rk4(osc, u, p, dt)
+        end
+        y[n] = u[1]
+    end
+    return y
+end
+
+ζ_true, ω_true = 0.15f0, 2.0f0
+dt, k, nobs = 0.005f0, 10, 200               # observation every k*dt = 0.05
+data_cpu = simulate(SVector(ζ_true, ω_true), dt, k, nobs) .+ 0.01f0 .* randn(Float32, nobs)
+data = CuArray(data_cpu)
+```
+
+## The kernel: one parameter pair per thread
+
+```{julia}
+function sweep_kernel!(cost, ζs, ωs, data, dt, k)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if i <= length(cost)
+        p = SVector(ζs[i], ωs[i])
+        u = SVector(1f0, 0f0)
+        J = 0f0
+        for n in 1:length(data)
+            for _ in 1:k
+                u = rk4(osc, u, p, dt)
+            end
+            e  = u[1] - data[n]               # data is read-only global memory
+            J += e * e
+        end
+        @inbounds cost[i] = J
+    end
+    return nothing
+end
+```
+
+## Launch over a 300 × 300 grid
+
+```{julia}
+ζ_grid = range(0.05f0, 0.5f0; length = 300)
+ω_grid = range(1f0, 3f0; length = 300)
+ζs = CuArray(vec([z for z in ζ_grid, w in ω_grid]))
+ωs = CuArray(vec([w for z in ζ_grid, w in ω_grid]))
+cost = CUDA.zeros(Float32, length(ζs))
+
+kern = @cuda launch=false sweep_kernel!(cost, ζs, ωs, data, dt, k)
+th   = min(length(cost), launch_configuration(kern.fun).threads)
+CUDA.@time kern(cost, ζs, ωs, data, dt, k; threads = th, blocks = cld(length(cost), th))
+CUDA.synchronize()
+
+J, idx = findmin(cost)                         # reduction on the GPU
+ζ_hat = CUDA.@allowscalar ζs[idx]
+ω_hat = CUDA.@allowscalar ωs[idx]
+println("estimate: ζ = $ζ_hat, ω = $ω_hat   (true: $ζ_true, $ω_true)")
+```
+
+## Look at the cost surface
+
+```{julia}
+using Plots
+Jmat = reshape(Array(cost), 300, 300)
+heatmap(collect(ω_grid), collect(ζ_grid), log10.(Jmat .+ 1f-6),
+        xlabel = "ω", ylabel = "ζ", title = "log10 cost")
+```
+
+## Extensions to try {.unnumbered}
+
+1. **Refine the search**: zoom the grid around the best point and repeat (coarse-to-fine).
+2. **Add a third parameter** (for example an initial velocity) and use a flat index with `CartesianIndices` to decode 3D grid positions.
+3. **Replace the oscillator** with a simplified aircraft short-period model `(α, q)` and identify its stability derivatives from simulated data.
+4. **Multi-GPU**: split the grid between your two cards with the weighted scheme from Part 11.
+5. **Save and analyse**: store the cost array in `.jld2` and `.npy`, then plot the surface in Python.
+6. **Use the result as a starting point** for a gradient-based fit (for example with `Optimization.jl`), which refines the best grid point.
+
+# Appendix A: Cheat sheet
+
+| Task | Code |
+|---|---|
+| Check GPU | `CUDA.functional()`, `CUDA.versioninfo()` |
+| List and switch devices | `collect(CUDA.devices())`, `CUDA.device!(1)` |
+| CPU to GPU and back | `CuArray(x)`, `Array(xg)` |
+| Create on GPU | `CUDA.rand(Float32, n)`, `CUDA.zeros(Float32, n, m)` |
+| Fused elementwise | `@. y = sin(a) * b + 2f0` |
+| Wait for the GPU | `CUDA.synchronize()` or `CUDA.@sync expr` |
+| Time | `@btime CUDA.@sync f($x)` |
+| Disable scalar indexing | `CUDA.allowscalar(false)` |
+| Global thread index (1D) | `(blockIdx().x - 1) * blockDim().x + threadIdx().x` |
+| 2D indices | same with `.x` and `.y` |
+| Launch | `@cuda threads=T blocks=B kernel!(args...)` |
+| Suggested config | `kern = @cuda launch=false k!(args...); launch_configuration(kern.fun).threads` |
+| Fixed-size local array | `MVector{N, Float32}(undef)` (N a literal or `const`) |
+| Shared memory | `CuStaticSharedArray(Float32, 256)`, `sync_threads()` |
+| Atomic add | `CUDA.@atomic arr[j] += v` |
+| Random numbers | `rand(Float32)`, `randn(Float32)` inside kernels; `CUDA.seed!(s)` outside |
+| Memory | `CUDA.memory_status()`, `CUDA.reclaim()` |
+| Profile | `CUDA.@profile begin ... end` |
+
+# Appendix B: Kernel checklist
+
+Before launching a kernel, confirm:
+
+- [ ] Returns `nothing`.
+- [ ] Index guard `if i <= N` is present.
+- [ ] No heap allocation (`zeros`, `[ ]`, `push!`, copying slices).
+- [ ] All variables are type-stable, and literals are `Float32` (`2f0`).
+- [ ] Output goes to a **preallocated** array; input and output arrays are different when neighbours are read.
+- [ ] Thread index is on the **first** array index.
+- [ ] `sync_threads()` is outside any `if` that only some threads enter.
+- [ ] Tested first on a small case against a CPU version.
+
+# Appendix C: Suggested path after this tutorial
+
+1. Re-implement one of your own Python ODE or sweep computations as a kernel, verify against the Python result, then scale `N`.
+2. Combine `DiffEqGPU` for standard solves with custom kernels for the cost evaluation and post-processing.
+3. Use Lux with GPU arrays for PINN components, and keep data on the GPU through the whole training loop.
+4. Read the CUDA.jl documentation sections on *Memory*, *Performance tips*, and *Profiling*.
+
+# Part 13: Chunked computation with overlapped writing
+
+Goal: while the GPU computes chunk `k+1`, a second Julia task writes chunk `k` to disk. This hides the cost of disk writes behind GPU compute and lets you process ensembles that are larger than GPU or CPU memory.
+
+*Prerequisites: `lorenz`, `rk4` (Part 4) and `lorenz_save!` (Part 5) must be defined. Start Julia with at least 2 threads (`julia -t auto`).*
+
+## The idea
+
+```
+GPU task:    compute chunk 1 | compute chunk 2 | compute chunk 3 | ...
+                             \                 \
+Writer task:                  write chunk 1     write chunk 2    ...
+```
+
+- The **GPU task** (main task) computes a chunk on the GPU, copies it into a CPU buffer, and hands the buffer to the writer.
+- The **writer task** takes full buffers, writes them to disk, and returns the buffers for reuse.
+- Two `Channel`s connect them: one carries **free** buffers to the GPU task, the other carries **full** buffers to the writer.
+- With two buffers, one is being written while the other is being filled. If the writer is slower than the GPU, the GPU task waits for a free buffer (automatic back-pressure, so memory never grows).
+
+## Setup
+
+```{julia}
+Pkg.add("HDF5")
+using CUDA, HDF5, StaticArrays
+
+N_total    = 400_000        # total number of trajectories
+chunk      = 50_000         # trajectories per chunk (must divide N_total here)
+nsteps     = 10_000
+save_every = 10
+dt         = 0.001f0
+nsave      = nsteps ÷ save_every
+@assert N_total % chunk == 0
+nchunks = N_total ÷ chunk
+
+ρs_host = collect(range(20f0, 40f0; length = N_total))     # all parameters (CPU)
+
+# device arrays, allocated ONCE and reused for every chunk
+ρs_gpu  = CUDA.zeros(Float32, chunk)
+out_gpu = CUDA.zeros(Float32, chunk, nsave + 1, 3)
+
+# host buffers: page-locked (pinned) for faster GPU -> CPU copies
+nbuf = 2
+bufs = [CUDA.pin(Array{Float32}(undef, chunk, nsave + 1, 3)) for _ in 1:nbuf]
+```
+
+`CUDA.pin` page-locks the host array. If it is unavailable in your version, replace it with a plain `Array{Float32}(undef, ...)`. The pipeline still works and the copies are just a little slower.
+
+Memory per chunk: `chunk * (nsave + 1) * 3 * 4` bytes. Here that is about 600 MB for the device array and 600 MB per host buffer.
+
+## Serial version (baseline)
+
+```{julia}
+function run_serial(path)
+    kern = @cuda launch=false lorenz_save!(out_gpu, ρs_gpu, dt, nsteps, save_every)
+    th   = min(chunk, launch_configuration(kern.fun).threads)
+    h5open(path, "w") do f
+        d = create_dataset(f, "traj", datatype(Float32),
+                           dataspace(N_total, nsave + 1, 3);
+                           chunk = (chunk, nsave + 1, 3))
+        for c in 1:nchunks
+            a = (c - 1) * chunk + 1
+            z = c * chunk
+            copyto!(ρs_gpu, ρs_host[a:z])
+            kern(out_gpu, ρs_gpu, dt, nsteps, save_every; threads = th, blocks = cld(chunk, th))
+            copyto!(bufs[1], out_gpu)       # GPU -> CPU
+            CUDA.synchronize()
+            d[a:z, :, :] = bufs[1]          # write to disk (GPU is idle here)
+        end
+    end
+end
+```
+
+## Pipelined version
+
+```{julia}
+function run_pipelined(path)
+    kern = @cuda launch=false lorenz_save!(out_gpu, ρs_gpu, dt, nsteps, save_every)
+    th   = min(chunk, launch_configuration(kern.fun).threads)
+
+    free = Channel{Int}(nbuf)                     # indices of buffers ready to fill
+    full = Channel{Tuple{Int,Int,Int}}(nbuf)      # (buffer index, first row, last row)
+    for b in 1:nbuf
+        put!(free, b)
+    end
+
+    # writer task: owns the file handle, writes whatever arrives
+    writer = Threads.@spawn begin
+        h5open(path, "w") do f
+            d = create_dataset(f, "traj", datatype(Float32),
+                               dataspace(N_total, nsave + 1, 3);
+                               chunk = (chunk, nsave + 1, 3))
+            for (b, a, z) in full                 # loop ends when `full` is closed
+                d[a:z, :, :] = bufs[b]
+                put!(free, b)                     # give the buffer back
+            end
+        end
+    end
+    errormonitor(writer)                          # print the error if the writer crashes
+
+    # GPU task: compute, copy, hand over
+    for c in 1:nchunks
+        a = (c - 1) * chunk + 1
+        z = c * chunk
+        b = take!(free)                           # waits if all buffers are still being written
+        copyto!(ρs_gpu, ρs_host[a:z])
+        kern(out_gpu, ρs_gpu, dt, nsteps, save_every; threads = th, blocks = cld(chunk, th))
+        copyto!(bufs[b], out_gpu)                 # GPU -> pinned CPU buffer
+        CUDA.synchronize()                        # make sure the copy is complete
+        put!(full, (b, a, z))                     # writer can now take it
+    end
+
+    close(full)                                   # tells the writer there is no more data
+    wait(writer)                                  # wait until the last chunk is on disk
+end
+```
+
+## Compare
+
+```{julia}
+run_serial("serial.h5");        # warm-up: compilation
+@time run_serial("serial.h5")
+@time run_pipelined("pipelined.h5")
+```
+
+The pipelined version approaches `max(total GPU time, total write time)` instead of their sum. If the GPU time or the write time dominates by a large factor, the gain is small. The gain is largest when both are comparable.
+
+## Verify the output
+
+```{julia}
+h5open("pipelined.h5", "r") do f
+    traj = read(f["traj"])
+    println(size(traj))                       # (N_total, nsave + 1, 3)
+    println(traj[1, 1:3, :])                  # first trajectory, first three saved points
+end
+```
+
+Reading in Python: HDF5.jl stores arrays so that `h5py` sees the **reversed** dimension order. `f["traj"].shape` is `(3, nsave + 1, N_total)` in Python, and `traj[:, :, i]` is trajectory `i + 1`.
+
+```python
+import h5py
+with h5py.File("pipelined.h5", "r") as f:
+    traj = f["traj"][:]          # shape (3, nsave+1, N_total)
+    x0 = traj[0, :, 0]           # x of the first trajectory
+```
+
+## How the pieces work
+
+- **`Channel`**: a thread-safe queue. `put!` blocks when it is full, `take!` blocks when it is empty, and iterating `for item in channel` ends once the channel is closed and drained.
+- **Two channels, one buffer pool**: a buffer is always owned by exactly one side (GPU task or writer), so the writer never reads a buffer that is being overwritten.
+- **`Threads.@spawn`**: runs the writer on another CPU thread, so it keeps writing while the main task waits for the GPU. This needs `julia -t 2` or more.
+- **`CUDA.synchronize()` before `put!`**: guarantees the copy has finished before the writer touches the buffer. Without it, a copy into pinned memory can still be in flight.
+- **One owner for the file**: only the writer task touches the HDF5 file, which avoids thread-safety problems.
+- **Chunked dataset** (`chunk = (...)`): the file is stored in the same chunk shapes you write, which makes each write efficient.
+- **`errormonitor(writer)`**: if the writer fails (disk full, bad path), the error is printed. In that case the GPU loop may block on `take!(free)`; interrupt it with `Ctrl+C`.
+
+## Choosing the chunk size and buffers
+
+- Make a chunk large enough to fill the GPU (tens of thousands of trajectories or more) so the kernel stays efficient.
+- Keep `chunk * (nsave + 1) * 3 * 4` bytes comfortably below free GPU memory and below your RAM divided by `nbuf`.
+- `nbuf = 2` is enough when write and compute times are similar. A larger `nbuf` smooths out uneven write times, at the cost of more host memory.
+- If chunks are very small, per-chunk overhead (copies, launches) dominates. If they are huge, you lose overlap at the start and end.
+
+## Variations
+
+- **Per-chunk files instead of one HDF5 file**: replace the write line in the writer with `npzwrite("chunk_$(a).npy", bufs[b])` or `jldsave("chunk_$(a).jld2"; traj = bufs[b])`. This is simpler and easy to read from Python, at the cost of many files.
+- **Reduce before writing**: compute statistics (mean, variance, extrema) on the GPU per chunk and write only those. This shrinks both the transfer and the write.
+- **Several writer tasks**: for very fast storage, run two writers on different files or datasets.
+
+## Exercises {.unnumbered}
+
+1. Measure the GPU time and the write time separately, then predict the pipelined time from `max(...)`. How close is the measurement?
+2. Set `nbuf = 1`. What happens to the speed, and why?
+3. Make the writer deliberately slow with `sleep(0.5)` before each write. Does the GPU task stall? Where?
+4. Replace HDF5 with per-chunk `.npy` files and read them back in Python.
+5. Combine this with Part 11: run one GPU task per card, each with its own device arrays, and send all full buffers to a single shared writer.
+6. (Advanced) Overlap the GPU-to-CPU copy with the next chunk's computation using two device buffers and separate tasks, so the GPU never idles during the copy.
